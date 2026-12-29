@@ -80,6 +80,27 @@ fn test_chunked_to_raw_with_trailer() {
 }
 
 #[test]
+fn test_chunked_to_raw_without_crlf() {
+    // wrong chunk sizes: the chunks do not end with CRLF
+    let body = Body::Chunked(vec![
+        ChunkType::Size("3\r\n".into()),
+        ChunkType::Chunk("abcXY".into()),
+        ChunkType::Size("3\r\n".into()),
+        ChunkType::Chunk("defZW".into()),
+        ChunkType::LastChunk("0\r\n".into()),
+        ChunkType::EndCRLF("\r\n".into()),
+    ]);
+    let mut tm = TestMessage::new(CHUNKED_HEADER.into(), body, None);
+    let mut buf = BytesMut::new();
+    chunked_to_raw(&mut tm, &mut buf);
+    let verify = "Host: example.com\r\n\
+                  Content-Type: text/html; charset=utf-8\r\n\
+                  Transfer-Encoding: chunked\r\n\
+                  abcXYdefZW";
+    assert_eq!(tm.into_bytes(), verify);
+}
+
+#[test]
 fn test_partial_chunked_to_raw() {
     let chunks = build_chunked_body_large().into_chunks();
     let body = partial_chunked_to_raw(chunks);

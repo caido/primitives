@@ -54,8 +54,8 @@ where
     body.into_iter().for_each(|chunk| {
         match chunk {
             // 1. Combine ChunkType::Chunk into one body.
-            ChunkType::Chunk(data) => {
-                buf.extend_from_slice(&data[..data.len() - 2])
+            chunk @ ChunkType::Chunk(_) => {
+                buf.extend_from_slice(chunk.chunk_data().unwrap_or_default())
             }
             // 2. If trailer is present,
             ChunkType::Trailers(trailer) => {
