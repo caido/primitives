@@ -1,5 +1,5 @@
 use bytes::BytesMut;
-use header_plz::OneHeaderMap;
+use header_plz::{OneHeaderMap, abnf::CRLF};
 
 // Enum to represent different types of Chunked Body
 #[derive(Clone, Eq, Debug, PartialEq)]
@@ -21,6 +21,19 @@ impl ChunkType {
         }
     }
 
+    /// The data of a [`ChunkType::Chunk`], `None` for the other variants.
+    ///
+    /// The trailing CRLF is removed only if it is there. When the peer sent a
+    /// wrong chunk size, the chunk ends with other bytes and they are kept.
+    pub fn chunk_data(&self) -> Option<&[u8]> {
+        match self {
+            ChunkType::Chunk(buf) => {
+                Some(buf.strip_suffix(CRLF).unwrap_or(buf))
+            }
+            _ => None,
+        }
+    }
+
     pub fn into_bytes(self) -> BytesMut {
         match self {
             ChunkType::Size(buf)
@@ -33,13 +46,7 @@ impl ChunkType {
 }
 
 pub fn total_chunk_size(chunks: &[ChunkType]) -> usize {
-    chunks.iter().fold(0, |acc, chunk| {
-        if let ChunkType::Chunk(data) = chunk {
-            acc + data.len() - 2 // CRLF
-        } else {
-            acc
-        }
-    })
+    chunks.iter().filter_map(ChunkType::chunk_data).map(<[u8]>::len).sum()
 }
 
 #[cfg(test)]
@@ -102,6 +109,25 @@ mod tests {
         let header_map = HeaderMap::from(BytesMut::from(raw_headers));
         let trailers = ChunkType::Trailers(header_map);
         assert_eq!(trailers.len(), 58);
+    }
+
+    #[test]
+    fn test_chunk_data() {
+        let chunk = |data: &str| ChunkType::Chunk(data.into());
+        assert_eq!(chunk("data\r\n").chunk_data(), Some(&b"data"[..]));
+        // only one CRLF belongs to the framing
+        assert_eq!(chunk("data\r\n\r\n").chunk_data(), Some(&b"data\r\n"[..]));
+        // wrong chunk size, nothing to remove
+        assert_eq!(chunk("abcXY").chunk_data(), Some(&b"abcXY"[..]));
+        assert_eq!(chunk("a").chunk_data(), Some(&b"a"[..]));
+        assert_eq!(ChunkType::Size("4\r\n".into()).chunk_data(), None);
+    }
+
+    #[test]
+    fn test_total_chunk_size_without_crlf() {
+        let chunks =
+            [ChunkType::Chunk("a".into()), ChunkType::Chunk("abcXY".into())];
+        assert_eq!(total_chunk_size(&chunks), 6);
     }
 
     #[test]
