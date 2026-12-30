@@ -52,6 +52,8 @@ pub enum ChunkReaderState {
  *
  *      2. ReadChunk call content_length_read() with buf and size as args,
  *         if true, then trasition to ReadSize and return ChunkedBody::Chunk
+ *         NOTE: the last two bytes are not required to be CRLF. A wrong size
+ *         is not an error, the bytes are handed out as received.
  *
  *      3. LastChunk should not reach this state. If reach this state, then
  *         change state to Failed and return LastChunk
@@ -88,7 +90,11 @@ impl ChunkReaderState {
                                 ));
                                 // 1.b.2. else, ReadChunk(size + 2)
                             } else {
-                                *self = Self::ReadChunk(size + 2);
+                                // The peer picks the size. One too large
+                                // to hold is never reached and reads like a
+                                // truncated chunk.
+                                *self =
+                                    Self::ReadChunk(size.saturating_add(2));
                             }
                             return Some(ChunkType::Size(
                                 buf.split_at_current_pos(),
@@ -200,7 +206,7 @@ impl ChunkReaderState {
             u64::from_str_radix(&String::from_utf8_lossy(hex_size), 16)?;
         // 3. Add CRLF
         buf.set_position(buf.position() + 2);
-        Ok(size as usize)
+        Ok(usize::try_from(size).unwrap_or(usize::MAX))
     }
 }
 
@@ -600,5 +606,83 @@ pub(crate) mod tests {
         }
 
         assert_eq!(cbuf.remaining().len(), 0);
+    }
+
+    // Feeds `input` to the reader as a chunked body and returns the chunks it
+    // produced, the final state and the bytes it did not hand out.
+    fn read_all(input: &str) -> (Vec<ChunkType>, ChunkReaderState, BytesMut) {
+        let mut buf = BytesMut::from(input);
+        let mut cbuf = Cursor::new(&mut buf);
+        let mut state = ChunkReaderState::ReadSize;
+        let mut chunks = Vec::new();
+        while let Some(chunk) = state.next(&mut cbuf) {
+            chunks.push(chunk);
+            if state == ChunkReaderState::LastChunk {
+                state = ChunkReaderState::EndCRLF;
+            }
+        }
+        (chunks, state, buf)
+    }
+
+    fn assert_bytes_kept(input: &str, chunks: Vec<ChunkType>, rest: BytesMut) {
+        let mut kept = BytesMut::new();
+        for chunk in chunks {
+            kept.extend_from_slice(&chunk.into_bytes());
+        }
+        kept.extend_from_slice(&rest);
+        assert_eq!(kept, input);
+    }
+
+    #[test]
+    fn test_chunked_reader_huge_size() {
+        // `usize::MAX` and the sizes next to it cannot have CRLF added to them
+        for size in [usize::MAX, usize::MAX - 1] {
+            let input = format!("{size:x}\r\nabc\r\n0\r\n\r\n");
+            let (chunks, state, rest) = read_all(&input);
+            assert_eq!(chunks.len(), 1, "size {size:x}");
+            assert!(matches!(chunks[0], ChunkType::Size(_)));
+            assert!(matches!(state, ChunkReaderState::ReadChunk(_)));
+            assert_eq!(rest, "abc\r\n0\r\n\r\n");
+            assert_bytes_kept(&input, chunks, rest);
+        }
+    }
+
+    #[test]
+    fn test_chunked_reader_size_overflows_u64() {
+        let input = "10000000000000000\r\nabc\r\n0\r\n\r\n";
+        let (chunks, state, rest) = read_all(input);
+        assert!(matches!(
+            state,
+            ChunkReaderState::Failed(ChunkReaderError::Size(_))
+        ));
+        assert_bytes_kept(input, chunks, rest);
+    }
+
+    #[test]
+    fn test_chunked_reader_missing_crlf_after_data() {
+        let input = "3\r\nabcXY0\r\n\r\n";
+        let (chunks, state, rest) = read_all(input);
+        assert_eq!(state, ChunkReaderState::End);
+        assert_eq!(chunks[1], ChunkType::Chunk("abcXY".into()));
+        assert_bytes_kept(input, chunks, rest);
+    }
+
+    #[test]
+    fn test_chunked_reader_size_too_small() {
+        let input = "3\r\nabcdefgh\r\n0\r\n\r\n";
+        let (chunks, state, rest) = read_all(input);
+        assert!(matches!(
+            state,
+            ChunkReaderState::Failed(ChunkReaderError::Size(_))
+        ));
+        assert_bytes_kept(input, chunks, rest);
+    }
+
+    #[test]
+    fn test_chunked_reader_size_too_large() {
+        let input = "a\r\nabc\r\n0\r\n\r\n";
+        let (chunks, state, rest) = read_all(input);
+        assert!(matches!(state, ChunkReaderState::ReadChunk(_)));
+        assert_bytes_kept(input, chunks, rest);
     }
 }
